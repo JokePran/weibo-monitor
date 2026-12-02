@@ -52,6 +52,9 @@ SESSION_END = (15, 0)
 # 单条推送里最多合并多少条微博（防止极端补推时消息过长被微信截断）
 BATCH_MAX = 6
 
+# 同一批微博连续推送失败多少次后放弃（防止每 4 分钟重试一次把当日 200 次额度烧光）
+MAX_PUSH_ATTEMPTS = 5
+
 # 2026 年 A 股休市日（工作日中休市的日期，来源：沪深交易所官方通知）
 # 每年更新一次即可；格式 YYYY-MM-DD
 HOLIDAYS_2026 = {
@@ -420,9 +423,24 @@ def main():
             break
 
         if code != 200:
-            # 其它失败：立刻停止，不推进基准，下一轮从这批继续
+            # 其它失败：先记失败次数；同一批连续失败过多就放弃，避免重试烧光配额
+            attempts = (state.get("push_fail_count", 0) + 1
+                        if state.get("push_fail_key") == chunk[0]["mid"] else 1)
+            state["push_fail_key"] = chunk[0]["mid"]
+            state["push_fail_count"] = attempts
             failed = True
-            log(f"推送失败（{chunk[0]['time']} 起的 {len(chunk)} 条），本轮中止，下一轮重试")
+            if attempts >= MAX_PUSH_ATTEMPTS:
+                # 放弃这批：推进基准跨过去，宁可丢这批也不再无谓消耗额度
+                state["last_mid"] = chunk[-1]["mid"]
+                state.pop("push_fail_key", None)
+                state.pop("push_fail_count", None)
+                save_state(state)
+                log(f"同一批已连续失败 {attempts} 次，放弃该批（{chunk[0]['time']} 起 "
+                    f"{len(chunk)} 条），推进基准继续后面的监控")
+            else:
+                save_state(state)
+                log(f"推送失败（{chunk[0]['time']} 起的 {len(chunk)} 条，第 {attempts} 次），"
+                    f"本轮中止，下一轮重试")
             break
 
         pushed += len(chunk)
@@ -430,6 +448,8 @@ def main():
         state["total_pushed"] = state.get("total_pushed", 0) + len(chunk)
         state["last_mid"] = chunk[-1]["mid"]
         state["last_check"] = now.isoformat()
+        state.pop("push_fail_key", None)
+        state.pop("push_fail_count", None)
         save_state(state)
         if idx < len(chunks) - 1:
             time.sleep(3)  # 极少数分多批时留间隔
