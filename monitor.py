@@ -49,6 +49,9 @@ CST = timezone(timedelta(hours=8))
 SESSION_START = (9, 30)
 SESSION_END = (15, 0)
 
+# 单条推送里最多合并多少条微博（防止极端补推时消息过长被微信截断）
+BATCH_MAX = 6
+
 # 2026 年 A 股休市日（工作日中休市的日期，来源：沪深交易所官方通知）
 # 每年更新一次即可；格式 YYYY-MM-DD
 HOLIDAYS_2026 = {
@@ -249,6 +252,25 @@ def build_message(p: dict) -> tuple:
     return title, "".join(parts)
 
 
+def build_batch_message(posts_batch) -> tuple:
+    """构造推送消息：单条时用常规格式，多条时合并成一条汇总。
+
+    合并的意义：pushplus 的微信免费通道对短时间内连续发送很敏感，
+    实测同一轮连发 4 条（间隔 3 秒）虽返回 code 200，但微信侧静默丢包。
+    合并成一条既避免丢包，也大幅节省每日 200 次的额度。
+    """
+    if len(posts_batch) == 1:
+        return build_message(posts_batch[0])
+
+    first, last = posts_batch[0], posts_batch[-1]
+    title = f"{AUTHOR} · {first['time'][-5:]}-{last['time'][-5:]} 共 {len(posts_batch)} 条"
+    blocks = []
+    for p in posts_batch:
+        blocks.append(build_message(p)[1])
+        blocks.append('<hr style="border:none;border-top:1px dashed #ddd;margin:14px 0;">')
+    return title, "".join(blocks[:-1])   # 去掉最后一条后面的分隔线
+
+
 def push_to_wechat(title: str, content: str) -> int:
     """通过 pushplus 推送（HTML 模板）。
 
@@ -348,60 +370,78 @@ def main():
 
     log(f"基准之后共 {len(candidates)} 条，逐条判断是否在交易时段内（09:30-15:00 当天）")
 
-    pushed = 0        # 本轮实际推送条数
-    skipped = 0       # 因不在交易时段而跳过条数
-    stopped = False   # 遇到推送失败提前中止
-    quota_hit = False  # 当日配额耗尽
-
+    # 分类：交易时段内的合并成一批推送；其余的（隔夜/开盘前/收盘后）只跳过
+    to_push = []
+    skipped = 0
     for p in candidates:
-        in_window = post_in_session(p, now)
-
-        if in_window and not dry_run:
-            title, content = build_message(p)
-            code = push_to_wechat(title, content)
-            if code == 900:
-                # 当日请求次数已用尽：继续尝试只会白费，标记后本日停止推送
-                quota_hit = True
-                stopped = True
-                state["quota_blocked"] = today
-                state["quota_blocked_at"] = now.isoformat()
-                save_state(state)
-                log("pushplus 当日配额已用尽（code 900），本日停止推送；该条未送达")
-                break
-            if code != 200:
-                # 其它失败：立刻停止本轮，不推进 last_mid，
-                # 下一轮从这条继续，已经推成功的不会重推。
-                stopped = True
-                log(f"推送失败，本轮中止（{p['time']}），下一轮从此条重试")
-                break
-            time.sleep(2)  # pushplus 限 5 次/分钟，逐条之间留间隔
-
-        if in_window:
-            if dry_run:
-                log(f"[DRY-RUN] 将推送: {p['time']} | {p['text'][:60]}")
-            pushed += 1
-            if not dry_run:
-                state["total_pushed"] = state.get("total_pushed", 0) + 1
+        if post_in_session(p, now):
+            to_push.append(p)
         else:
             skipped += 1
             log(f"跳过（非交易时段）: {p['time']} mid={p['mid']}")
 
-        # 每条处理完立即推进并落盘：既跨过不推的微博，也防止重复推送
-        if not dry_run:
-            state["last_mid"] = p["mid"]
-            state["last_check"] = now.isoformat()
-            save_state(state)
-
     if dry_run:
-        log(f"[DRY-RUN] 将推送 {pushed} 条，跳过 {skipped} 条；不更新状态")
+        for p in to_push:
+            log(f"[DRY-RUN] 将推送: {p['time']} | {p['text'][:60]}")
+        log(f"[DRY-RUN] 将合并推送 {len(to_push)} 条（1 条消息），跳过 {skipped} 条；不更新状态")
         return
 
-    if skipped and pushed == 0 and not stopped:
+    if not to_push:
+        # 全是隔夜内容：直接推进基准，不推送
+        state["last_mid"] = candidates[-1]["mid"]
+        state["last_check"] = now.isoformat()
+        save_state(state)
         log(f"本轮无交易时段内新微博（跳过 {skipped} 条隔夜/非时段内容）")
+        return
+
+    # 同轮多条合并为一条推送：微信模板消息对短时间连发很敏感，
+    # 分条发（哪怕间隔 2-3 秒、返回 200）会被静默丢弃，合并后只发一次最稳。
+    chunks = [to_push[i:i + BATCH_MAX] for i in range(0, len(to_push), BATCH_MAX)]
+    if len(to_push) > 1:
+        log(f"本轮 {len(to_push)} 条新微博，合并为 {len(chunks)} 条消息推送")
+
+    pushed = 0
+    sent_msgs = 0
+    quota_hit = False
+    failed = False
+
+    for idx, chunk in enumerate(chunks):
+        title, content = build_batch_message(chunk)
+        code = push_to_wechat(title, content)
+
+        if code == 900:
+            # 当日请求次数已用尽：本日停止，未送达的留到明天自然过期
+            quota_hit = True
+            failed = True
+            state["quota_blocked"] = today
+            state["quota_blocked_at"] = now.isoformat()
+            save_state(state)
+            log("pushplus 当日配额已用尽（code 900），本日停止推送；该批未送达")
+            break
+
+        if code != 200:
+            # 其它失败：立刻停止，不推进基准，下一轮从这批继续
+            failed = True
+            log(f"推送失败（{chunk[0]['time']} 起的 {len(chunk)} 条），本轮中止，下一轮重试")
+            break
+
+        pushed += len(chunk)
+        sent_msgs += 1
+        state["total_pushed"] = state.get("total_pushed", 0) + len(chunk)
+        state["last_mid"] = chunk[-1]["mid"]
+        state["last_check"] = now.isoformat()
+        save_state(state)
+        if idx < len(chunks) - 1:
+            time.sleep(3)  # 极少数分多批时留间隔
+
+    # 全部推送成功时，把基准推进到最后一条候选，覆盖尾部被跳过的内容
+    if not failed:
+        state["last_mid"] = candidates[-1]["mid"]
 
     state["last_check"] = now.isoformat()
     save_state(state)
-    log(f"本轮结束：推送 {pushed} 条，跳过 {skipped} 条，累计推送 {state.get('total_pushed', 0)} 条")
+    log(f"本轮结束：推送 {pushed} 条（{sent_msgs} 条消息），"
+        f"跳过 {skipped} 条，累计推送 {state.get('total_pushed', 0)} 条")
     if quota_hit:
         log("提示：pushplus 免费额度按自然日重置，明天会自动恢复推送")
 
