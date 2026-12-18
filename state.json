@@ -1,7 +1,7 @@
 {
   "last_mid": "5377437829694085",
   "initialized_at": "2026-11-20T10:11:05.048501+08:00",
-  "last_check": "2026-12-18T14:20:10.814585+08:00",
+  "last_check": "2026-12-18T14:24:16.344010+08:00",
   "total_pushed": 231,
   "quota_blocked": "2026-11-24",
   "quota_blocked_reason": "pushplus 返回 900，当日请求次数已用尽",
